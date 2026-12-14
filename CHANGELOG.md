@@ -5,6 +5,8 @@ Notable changes are recorded here using the Keep a Changelog format and semantic
 
 ## Unreleased
 
+## [0.2.0] - 2026-12-14
+
 ### Added
 
 - Background typing (setting "Keep typing when the game is in the background", on by default):
