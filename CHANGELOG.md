@@ -5,6 +5,8 @@ Notable changes are recorded here using the Keep a Changelog format and semantic
 
 ## Unreleased
 
+## [0.2.1] - 2026-12-14
+
 ### Fixed
 
 - Keys could land in the program in front: while the game was in front, keys still went through
