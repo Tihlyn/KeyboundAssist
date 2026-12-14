@@ -63,12 +63,8 @@ public sealed class Typist
     private const long MinWordAgeMs = 250;
     private const long StallMs = 6000;
     private const int MaxKeyRetries = 2;
-
-    // Lost background keys in a row before background typing is switched off. A lost first key, two
-    // retries and a wake-up letter happen in the foreground too (4); a dead channel loses them all.
-    private const int MaxBackgroundMisses = 6;
     private const string NotFocused = "game window not in front — paused";
-    private const string BackgroundOff = "game window not in front — paused (background typing unavailable)";
+    private const string NoWindow = "the game window cannot take keys from this thread — paused";
     private const string InputsDisabled = "inputs disabled — waiting";
 
     private readonly Configuration config;
@@ -119,13 +115,6 @@ public sealed class Typist
     // not wake the box: the only post-stun key lost besides Backspace was '.', Shift on AZERTY).
     private bool needsPlainStart;
 
-    // Background typing: the held key's path (its key-up must take the same one), the last key's path,
-    // and lost background keys in a row; failed = switched off until the next arm.
-    private bool heldInBackground;
-    private bool lastKeyBackground;
-    private int backgroundMisses;
-    private bool backgroundFailed;
-
     public Typist(Configuration config, KtgReader reader, Action<string> notify)
     {
         this.config = config;
@@ -152,20 +141,17 @@ public sealed class Typist
 
     public TypistStats Stats { get; } = new();
 
-    // Keys can go out now: the game is in front (SendInput), or background typing is on and working.
-    public bool CanSend => KeySender.GameFocused || this.BackgroundReady;
+    // Keys can go out now. They only ever go to the game window; with background typing off, typing
+    // still pauses while another window is in front.
+    public bool CanSend => KeySender.OnWindowThread && (this.config.TypeInBackground || KeySender.GameFocused);
 
-    private bool BackgroundReady => this.config.TypeInBackground && !this.backgroundFailed && KeySender.OnWindowThread;
-
-    private string Paused => this.config.TypeInBackground ? BackgroundOff : NotFocused;
+    private string Paused => KeySender.OnWindowThread ? NotFocused : NoWindow;
 
     public void Arm(bool on)
     {
         this.ReleaseKeys();
         this.Armed = on;
         this.consecutiveRecoveries = 0;
-        this.backgroundFailed = false;
-        this.backgroundMisses = 0;
         this.Reset(on ? Phase.Waiting : Phase.Off);
         this.LastAction = on ? (this.config.DryRun ? "armed (dry run: no keys sent)" : "armed") : "disarmed";
     }
@@ -176,7 +162,7 @@ public sealed class Typist
     {
         if (this.held is { } k)
         {
-            KeySender.Up(k, this.heldInBackground);
+            KeySender.Up(k);
             this.held = null;
         }
     }
@@ -305,7 +291,6 @@ public sealed class Typist
                 // Lost keys are handled once keys can go out again (alt-tab without background typing).
                 if (now - this.sentAt <= EchoTimeoutMs || this.held is not null || !this.CanSend)
                     return;
-                this.CountBackgroundMiss();
                 if (this.lastStroke is { IsPacket: true } && this.echoFrom.Length == 0 && this.Target.Length > 0)
                 {
                     // A Unicode character may not wake an empty box: pick other words while this one is up.
@@ -344,8 +329,9 @@ public sealed class Typist
                 return;
             }
 
-            if (this.awaitingEcho && input.Length > 0)
-                this.OnUnexpectedEcho(input);
+            // A Unicode character that came out differently (the box may not take it): leave the word.
+            if (this.awaitingEcho && input.Length > 0 && this.lastStroke is { IsPacket: true } && this.Target.Length > 0)
+                this.skipWords.Add(this.Target);
             this.awaitingEcho = false;
             if (input.Length > 0)
             {
@@ -376,8 +362,6 @@ public sealed class Typist
             this.lastProgressAt = now;
             this.needsPlainStart = false;
             this.reactivations = 0;
-            if (this.lastKeyBackground)
-                this.backgroundMisses = 0;
         }
 
         this.Step(s, input, now, dry);
@@ -548,8 +532,6 @@ public sealed class Typist
 
                 if (input.Length == 0)
                 {
-                    if (this.lastKeyBackground)
-                        this.backgroundMisses = 0;
                     this.Typed = string.Empty;
                     this.Target = string.Empty;
                     this.Phase = Phase.Idle;
@@ -557,7 +539,6 @@ public sealed class Typist
                 }
                 else if (now - this.submittedAt > VerdictTimeoutMs && this.held is null)
                 {
-                    this.CountBackgroundMiss();
                     // Enter swallowed: press it again once if everything still checks out.
                     var retry = this.enterRetries < 1 && Present(s, this.Target) && SameText(input, this.Target)
                                 && this.CanSend && this.gaze.EmptyBy(now) - now > HumanTiming.SubmitOverheadMs;
@@ -730,8 +711,6 @@ public sealed class Typist
             if (input != this.activationFrom || this.reader.LastActivationAt >= this.activationSentAt)
             {
                 this.activationSentAt = 0;
-                if (this.lastKeyBackground)
-                    this.backgroundMisses = 0;
                 this.Typed = input;
                 this.Phase = Phase.Erasing;
                 this.dueAt = now + this.timing.Erase();
@@ -742,7 +721,6 @@ public sealed class Typist
             if (now - this.activationSentAt <= EchoTimeoutMs)
                 return;
             this.activationSentAt = 0;
-            this.CountBackgroundMiss();
             if (++this.activationTries >= 4)
             {
                 this.Recover("the box would not wake up");
@@ -850,19 +828,16 @@ public sealed class Typist
         this.dueAt = now;
     }
 
-    // Through SendInput while the game is in front, else as window messages (callers check CanSend).
+    // To the game window only (callers check CanSend).
     private bool Press(KeyStroke k, long now)
     {
-        var background = !KeySender.GameFocused;
-        if (!KeySender.Down(k, background))
+        if (!KeySender.Down(k))
         {
-            this.Recover(background ? "background key could not be sent" : "SendInput failed");
+            this.Recover("the key could not be sent to the game window");
             return false;
         }
 
         this.held = k;
-        this.heldInBackground = background;
-        this.lastKeyBackground = background;
         this.keyUpAt = now + this.timing.KeyHold();
         this.lastProgressAt = now;
         this.lastKeyAt = now;
@@ -987,32 +962,6 @@ public sealed class Typist
         // A dry "kill" lasts until the slot shows another word or empties.
         this.drySubmitted.RemoveWhere(d => !this.slotSeen.TryGetValue(d.Slot, out var seen) || seen.Word != d.Word);
         this.skipWords.RemoveWhere(w => !s.Words.Any(x => x.Word == w));
-    }
-
-    // A key we sent did not show up. Lost background keys in a row mean the window messages do not
-    // reach the box: switch background typing off rather than keep sending keys blind.
-    private void CountBackgroundMiss()
-    {
-        if (this.lastKeyBackground && !this.backgroundFailed && ++this.backgroundMisses >= MaxBackgroundMisses)
-            this.DisableBackground($"{this.backgroundMisses} keys in a row did not reach the input box");
-    }
-
-    // The box changed in a way our last key cannot explain.
-    private void OnUnexpectedEcho(string input)
-    {
-        // A Unicode character that came out differently (the box may not take it): leave the word.
-        if (this.lastStroke is { IsPacket: true } && this.Target.Length > 0)
-            this.skipWords.Add(this.Target);
-        // Nobody can type into the game while it is behind another window: the message went wrong
-        // (a doubled or different character).
-        if (this.lastKeyBackground && !this.backgroundFailed && !KeySender.GameFocused)
-            this.DisableBackground($"the box shows \"{input}\" where \"{this.Typed}\" was expected");
-    }
-
-    private void DisableBackground(string why)
-    {
-        this.backgroundFailed = true;
-        this.notify($"background typing switched off: {why}. Typing continues while the game is in front; re-arm (/kba on) to try again.");
     }
 
     private void SetTarget(string word)

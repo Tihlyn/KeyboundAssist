@@ -69,7 +69,7 @@ public sealed class ConfigWindow : Window
         }
 
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Keys go straight to the game window, never to the program in front.\nOff: alt-tabbing pauses typing.");
+            ImGui.SetTooltip("Keys always go to the game window only, never to the program in front.\nOff: typing pauses while another window is in front.");
 
         var oldest = c.PreferOldestWord;
         if (ImGui.Checkbox("Prefer words that have been up longest", ref oldest))

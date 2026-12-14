@@ -5,6 +5,13 @@ Notable changes are recorded here using the Keep a Changelog format and semantic
 
 ## Unreleased
 
+### Fixed
+
+- Keys could land in the program in front: while the game was in front, keys still went through
+  `SendInput`, which delivers to whatever window is in front at that instant (and a held Shift was
+  system-wide). Every key now goes to the game window only, in front or not, as window messages.
+  The background-typing fallback that switched back to `SendInput` is gone with it.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

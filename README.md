@@ -20,11 +20,11 @@ or trigger a penalty.
 - Types any character: real key presses for everything your layout reaches with or without Shift,
   Unicode input for the rest (AltGr symbols, accents behind dead keys, characters not on the
   keyboard). Only emoji are out.
-- Keeps typing when the game is in the background (setting, on by default): while the game window
-  is in front it sends real key presses (`SendInput`); behind other windows it sends the game window
-  the same key-down / character / key-up messages directly, so keys never reach the program in
-  front. If those keys stop showing up in the box, background typing switches itself off (until you
-  re-arm) and typing pauses on alt-tab instead.
+- Keys only ever go to the game window: every press is sent to it directly as the key-down /
+  character / key-up messages a real key press produces, never through the system input queue, so
+  nothing it types can land in another program, whichever window is in front.
+- Keeps typing when the game is in the background (setting, on by default); turned off, typing
+  pauses while another window is in front.
 - Gaze casts ("Cursed Gaze", "Dynamic Sensory Jammer"): only starts a word it can finish and
   submit before the cast ends, erases otherwise, and presses no key for 5 s after the bar
   disappears (any key in that window stuns). If one of its own keys still gets stunned after a

@@ -154,11 +154,13 @@ appears, and Enter submits. Keybound Assist therefore sends real key presses wit
 (scan codes, Shift resolved per character through the game thread's layout via `VkKeyScanW`),
 only while the game window is in the foreground.
 
-**Background mode (v0.2.0, not yet observed in KTG):** while the game is not in front, Keybound
-Assist sends the full sequence a real press produces, `WM_KEYDOWN` (Shift first if needed) →
-`WM_CHAR` → `WM_KEYUP`, with `SendMessageW` from the framework thread (the window's thread), so the
-game's own `TranslateMessage` cannot add a second character. Characters without a plain/Shift key
-go as `VK_PACKET` + `WM_CHAR` (`SendInput` `KEYEVENTF_UNICODE` in the foreground). Whether a
+**Window messages (v0.2.0 background mode; every key since v0.2.1):** the full sequence a real
+press produces, `WM_KEYDOWN` (Shift first if needed) → `WM_CHAR` → `WM_KEYUP`, sent with
+`SendMessageW` from the framework thread (the window's thread), so the game's own
+`TranslateMessage` cannot add a second character. Works in KTG with the game in the background
+(player report, 2026-12-14). v0.2.0 still used `SendInput` while the game was in front, and some
+keys reached the window in front (focus changes between the check and delivery); v0.2.1 sends every
+key this way. Characters without a plain/Shift key go as `VK_PACKET` + `WM_CHAR`. Whether a
 `VK_PACKET` key-down activates an empty box is unknown, so words starting with one are picked last.
 
 ## Open questions

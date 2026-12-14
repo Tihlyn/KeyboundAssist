@@ -11,22 +11,17 @@ public readonly record struct KeyStroke(ushort Vk, ushort Scan, bool Shift, char
     public bool IsPacket => this.Vk == KeySender.VkPacket;
 }
 
-// Two ways to press a key:
-// - Foreground: SendInput, real key presses (sessions 5–6). They go to the foreground window, so
-//   only while the game is in front.
-// - Background: the messages a real press produces (WM_KEYDOWN, the WM_CHAR TranslateMessage derives
-//   from it, WM_KEYUP), sent straight to the game window, so typing goes on behind other windows and
-//   no key ever reaches another program. A bare WM_CHAR is not enough in KTG (session 4): the
-//   key-down is what activates the box.
+// Every key goes to the game window and nowhere else: the messages a real press produces
+// (WM_KEYDOWN, the WM_CHAR TranslateMessage derives from it, WM_KEYUP) are sent straight to the
+// game's window procedure, whether the game is in front or not. Nothing is injected into the system
+// input queue (SendInput, used up to v0.2.0, goes to whatever window is in front at that instant, and
+// a Shift it held stayed down system-wide). A bare WM_CHAR is not enough in KTG (session 4): the
+// key-down is what activates the box.
 // Esc is deliberately absent: it also means "Quit".
 public static class KeySender
 {
     public const ushort VkPacket = 0xE7;
 
-    private const uint InputKeyboard = 1;
-    private const uint KeyEventFKeyUp = 0x0002;
-    private const uint KeyEventFUnicode = 0x0004;
-    private const uint KeyEventFScanCode = 0x0008;
     private const uint MapVkToVsc = 0;
     private const uint WmKeyDown = 0x0100;
     private const uint WmKeyUp = 0x0101;
@@ -47,11 +42,12 @@ public static class KeySender
 
     private static KeyStroke ShiftKey { get; } = Make(VkShift, false, '\0');
 
+    // The game's main window (this process's own).
     public static nint Window
     {
         get
         {
-            if (window == 0)
+            if (window == 0 || !IsWindow(window))
                 window = Process.GetCurrentProcess().MainWindowHandle;
             return window;
         }
@@ -59,8 +55,8 @@ public static class KeySender
 
     public static bool GameFocused => Window != 0 && GetForegroundWindow() == Window;
 
-    // Background messages go synchronously into the window procedure, so only from the thread that
-    // owns the game window (the framework thread): from any other thread SendMessage would block on it.
+    // Messages go synchronously into the window procedure, so only from the thread that owns the game
+    // window (the framework thread): from any other thread SendMessage would block on it.
     public static bool OnWindowThread => Window != 0 && GetWindowThreadProcessId(Window, 0) == GetCurrentThreadId();
 
     // Null only for characters that cannot be sent one at a time (emoji halves, control characters).
@@ -90,10 +86,32 @@ public static class KeySender
         return true;
     }
 
-    public static bool Down(KeyStroke k, bool background) => background ? MessageDown(k) : InputDown(k);
+    // What the window procedure sees for a real press: Shift down, the key down, then its character
+    // (TranslateMessage makes one for Backspace and Enter too). SendMessage skips the message loop, so
+    // the game's own TranslateMessage cannot add a second, Shift-less character.
+    public static bool Down(KeyStroke k)
+    {
+        if (!OnWindowThread)
+            return false;
+        if (k.Shift)
+            SendMessageW(Window, WmKeyDown, (nint)VkShift, DownParam(ShiftKey.Scan));
+        var scan = k.IsPacket ? (ushort)0 : k.Scan;
+        SendMessageW(Window, WmKeyDown, (nint)k.Vk, DownParam(scan));
+        SendMessageW(Window, WmChar, (nint)k.Char, DownParam(scan));
+        return true;
+    }
 
-    // Release the way the key was pressed: a SendInput key-up also clears the system's key state.
-    public static bool Up(KeyStroke k, bool background) => background ? MessageUp(k) : InputUp(k);
+    // Key-ups make no characters, so off the window thread (unload) they can simply be posted.
+    public static bool Up(KeyStroke k)
+    {
+        if (Window == 0)
+            return false;
+        var direct = OnWindowThread;
+        Deliver(direct, WmKeyUp, (nint)k.Vk, UpParam(k.IsPacket ? (ushort)0 : k.Scan));
+        if (k.Shift)
+            Deliver(direct, WmKeyUp, (nint)VkShift, UpParam(ShiftKey.Scan));
+        return true;
+    }
 
     private static KeyStroke? ResolveOnLayout(char c, nint layout)
     {
@@ -131,53 +149,6 @@ public static class KeySender
 
     private static KeyStroke Make(ushort vk, bool shift, char c) => new(vk, (ushort)MapVirtualKeyW(vk, MapVkToVsc), shift, c);
 
-    private static bool InputDown(KeyStroke k)
-    {
-        Span<Input> inputs = stackalloc Input[2];
-        var n = 0;
-        if (k.Shift)
-            inputs[n++] = Key(ShiftKey, up: false);
-        inputs[n++] = Key(k, up: false);
-        return Send(inputs[..n]);
-    }
-
-    private static bool InputUp(KeyStroke k)
-    {
-        Span<Input> inputs = stackalloc Input[2];
-        var n = 0;
-        inputs[n++] = Key(k, up: true);
-        if (k.Shift)
-            inputs[n++] = Key(ShiftKey, up: true);
-        return Send(inputs[..n]);
-    }
-
-    // What the window procedure sees for a real press: Shift down, the key down, then its character
-    // (TranslateMessage makes one for Backspace and Enter too). SendMessage skips the message loop, so
-    // the game's own TranslateMessage cannot add a second, Shift-less character.
-    private static bool MessageDown(KeyStroke k)
-    {
-        if (!OnWindowThread)
-            return false;
-        if (k.Shift)
-            SendMessageW(Window, WmKeyDown, (nint)VkShift, DownParam(ShiftKey.Scan));
-        var scan = k.IsPacket ? (ushort)0 : k.Scan;
-        SendMessageW(Window, WmKeyDown, (nint)k.Vk, DownParam(scan));
-        SendMessageW(Window, WmChar, (nint)k.Char, DownParam(scan));
-        return true;
-    }
-
-    // Key-ups make no characters, so off the window thread (unload) they can simply be posted.
-    private static bool MessageUp(KeyStroke k)
-    {
-        if (Window == 0)
-            return false;
-        var direct = OnWindowThread;
-        Deliver(direct, WmKeyUp, (nint)k.Vk, UpParam(k.IsPacket ? (ushort)0 : k.Scan));
-        if (k.Shift)
-            Deliver(direct, WmKeyUp, (nint)VkShift, UpParam(ShiftKey.Scan));
-        return true;
-    }
-
     private static void Deliver(bool direct, uint msg, nint wParam, nint lParam)
     {
         if (direct)
@@ -190,48 +161,6 @@ public static class KeySender
     private static nint DownParam(ushort scan) => (nint)(1u | ((uint)(scan & 0xFF) << 16));
 
     private static nint UpParam(ushort scan) => (nint)(1u | ((uint)(scan & 0xFF) << 16) | (1u << 30) | (1u << 31));
-
-    private static Input Key(KeyStroke k, bool up) => new()
-    {
-        Type = InputKeyboard,
-        Ki = new KeybdInput
-        {
-            // A packet carries its character in the scan field.
-            Vk = k.IsPacket ? (ushort)0 : k.Vk,
-            Scan = k.Scan,
-            Flags = (k.IsPacket ? KeyEventFUnicode : KeyEventFScanCode) | (up ? KeyEventFKeyUp : 0),
-        },
-    };
-
-    private static unsafe bool Send(Span<Input> inputs)
-    {
-        fixed (Input* p = inputs)
-            return SendInput((uint)inputs.Length, p, sizeof(Input)) == inputs.Length;
-    }
-
-    // INPUT is 40 bytes on x64: type + padding + the 32-byte union (MOUSEINPUT is its largest member).
-    [StructLayout(LayoutKind.Explicit, Size = 40)]
-    private struct Input
-    {
-        [FieldOffset(0)]
-        public uint Type;
-
-        [FieldOffset(8)]
-        public KeybdInput Ki;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct KeybdInput
-    {
-        public ushort Vk;
-        public ushort Scan;
-        public uint Flags;
-        public uint Time;
-        public nint ExtraInfo;
-    }
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern unsafe uint SendInput(uint count, Input* inputs, int size);
 
     [DllImport("user32.dll")]
     private static extern short VkKeyScanExW(char ch, nint layout);
@@ -247,6 +176,9 @@ public static class KeySender
 
     [DllImport("user32.dll")]
     private static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(nint window);
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(nint window, nint processId);

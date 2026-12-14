@@ -56,7 +56,7 @@ public sealed class StatusWindow : Window
         };
         ImGui.TextColored(color, $"{typist.Phase}{(config.DryRun && typist.Armed ? " (dry run)" : string.Empty)}");
         if (typist.Armed && !config.DryRun && !KeySender.GameFocused)
-            ImGui.TextColored(Amber, typist.CanSend ? "Game in background: typing through the game window" : "Game in background: paused");
+            ImGui.TextColored(Amber, typist.CanSend ? "Game in background: still typing (keys go to the game only)" : "Game in background: paused");
         if (typist.GazeReason is { } gaze)
             ImGui.TextColored(Red, $"GAZE: {gaze}");
         if (snap.Stunned)
