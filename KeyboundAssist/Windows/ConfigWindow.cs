@@ -61,6 +61,16 @@ public sealed class ConfigWindow : Window
             changed = true;
         }
 
+        var background = c.TypeInBackground;
+        if (ImGui.Checkbox("Keep typing when the game is in the background", ref background))
+        {
+            c.TypeInBackground = background;
+            changed = true;
+        }
+
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Keys go straight to the game window, never to the program in front.\nOff: alt-tabbing pauses typing.");
+
         var oldest = c.PreferOldestWord;
         if (ImGui.Checkbox("Prefer words that have been up longest", ref oldest))
         {

@@ -29,6 +29,10 @@ public sealed class Configuration : IPluginConfiguration
     // Lowercase is accepted (matching ignores case) and saves Shift presses.
     public bool TypeLowercase { get; set; } = true;
 
+    // Keep typing while another window is in front: keys go to the game window as messages, never
+    // to the program in front. Off = pause on alt-tab.
+    public bool TypeInBackground { get; set; } = true;
+
     // Favor words that have been on screen longest instead of picking at random.
     public bool PreferOldestWord { get; set; } = true;
 

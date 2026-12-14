@@ -154,6 +154,13 @@ appears, and Enter submits. Keybound Assist therefore sends real key presses wit
 (scan codes, Shift resolved per character through the game thread's layout via `VkKeyScanW`),
 only while the game window is in the foreground.
 
+**Background mode (v0.2.0, not yet observed in KTG):** while the game is not in front, Keybound
+Assist sends the full sequence a real press produces, `WM_KEYDOWN` (Shift first if needed) →
+`WM_CHAR` → `WM_KEYUP`, with `SendMessageW` from the framework thread (the window's thread), so the
+game's own `TranslateMessage` cannot add a second character. Characters without a plain/Shift key
+go as `VK_PACKET` + `WM_CHAR` (`SendInput` `KEYEVENTF_UNICODE` in the foreground). Whether a
+`VK_PACKET` key-down activates an empty box is unknown, so words starting with one are picked last.
+
 ## Open questions
 - Where the per-enemy state lives (slot ↔ objId ↔ word list): `AddonKTGEWord` itself, or a duty
   director. Session 3 watches the addon memory.

@@ -47,7 +47,8 @@ public sealed class TypistStats
 }
 
 // Human-paced typist. Rules that make it error-free:
-// - Enter is pressed only when the box equals (ignoring case) a word that is on screen right now.
+// - Enter is pressed only when the box equals a word that is on screen right now (A–Z ignoring case,
+//   any other character exactly).
 // - A target that disappears mid-word is carried over to another word sharing the typed prefix,
 //   otherwise erased with Backspace — never submitted.
 // - The box is empty whenever a gaze cast resolves (GazeGuard), so those casts cannot stun us.
@@ -62,7 +63,12 @@ public sealed class Typist
     private const long MinWordAgeMs = 250;
     private const long StallMs = 6000;
     private const int MaxKeyRetries = 2;
+
+    // Lost background keys in a row before background typing is switched off. A lost first key, two
+    // retries and a wake-up letter happen in the foreground too (4); a dead channel loses them all.
+    private const int MaxBackgroundMisses = 6;
     private const string NotFocused = "game window not in front — paused";
+    private const string BackgroundOff = "game window not in front — paused (background typing unavailable)";
     private const string InputsDisabled = "inputs disabled — waiting";
 
     private readonly Configuration config;
@@ -75,6 +81,9 @@ public sealed class Typist
 
     // Dry run types nothing, so a "submitted" word stays up; treat it as done until its slot changes.
     private readonly HashSet<(uint Slot, string Word)> drySubmitted = new();
+
+    // Words left alone while on screen: a Unicode character in them did not type as sent.
+    private readonly HashSet<string> skipWords = new(StringComparer.Ordinal);
 
     private string targetText = string.Empty;
     private string echoFrom = string.Empty;
@@ -110,6 +119,13 @@ public sealed class Typist
     // not wake the box: the only post-stun key lost besides Backspace was '.', Shift on AZERTY).
     private bool needsPlainStart;
 
+    // Background typing: the held key's path (its key-up must take the same one), the last key's path,
+    // and lost background keys in a row; failed = switched off until the next arm.
+    private bool heldInBackground;
+    private bool lastKeyBackground;
+    private int backgroundMisses;
+    private bool backgroundFailed;
+
     public Typist(Configuration config, KtgReader reader, Action<string> notify)
     {
         this.config = config;
@@ -136,11 +152,20 @@ public sealed class Typist
 
     public TypistStats Stats { get; } = new();
 
+    // Keys can go out now: the game is in front (SendInput), or background typing is on and working.
+    public bool CanSend => KeySender.GameFocused || this.BackgroundReady;
+
+    private bool BackgroundReady => this.config.TypeInBackground && !this.backgroundFailed && KeySender.OnWindowThread;
+
+    private string Paused => this.config.TypeInBackground ? BackgroundOff : NotFocused;
+
     public void Arm(bool on)
     {
         this.ReleaseKeys();
         this.Armed = on;
         this.consecutiveRecoveries = 0;
+        this.backgroundFailed = false;
+        this.backgroundMisses = 0;
         this.Reset(on ? Phase.Waiting : Phase.Off);
         this.LastAction = on ? (this.config.DryRun ? "armed (dry run: no keys sent)" : "armed") : "disarmed";
     }
@@ -151,7 +176,7 @@ public sealed class Typist
     {
         if (this.held is { } k)
         {
-            KeySender.Up(k);
+            KeySender.Up(k, this.heldInBackground);
             this.held = null;
         }
     }
@@ -277,8 +302,16 @@ public sealed class Typist
         {
             if (this.awaitingEcho && input == this.echoFrom)
             {
-                if (now - this.sentAt <= EchoTimeoutMs || this.held is not null)
+                // Lost keys are handled once keys can go out again (alt-tab without background typing).
+                if (now - this.sentAt <= EchoTimeoutMs || this.held is not null || !this.CanSend)
                     return;
+                this.CountBackgroundMiss();
+                if (this.lastStroke is { IsPacket: true } && this.echoFrom.Length == 0 && this.Target.Length > 0)
+                {
+                    // A Unicode character may not wake an empty box: pick other words while this one is up.
+                    this.skipWords.Add(this.Target);
+                }
+
                 // A lost Backspace means the box went inactive (after a stun): wake it with a letter.
                 if (this.lastStroke == KeySender.Backspace && input.Length > 0)
                 {
@@ -300,7 +333,7 @@ public sealed class Typist
                         this.Recover("keys are not reaching the input box");
                     }
                 }
-                else if (KeySender.GameFocused && this.Press(k, now))
+                else if (this.Press(k, now))
                 {
                     this.keyRetries++;
                     this.Stats.Retries++;
@@ -311,6 +344,8 @@ public sealed class Typist
                 return;
             }
 
+            if (this.awaitingEcho && input.Length > 0)
+                this.OnUnexpectedEcho(input);
             this.awaitingEcho = false;
             if (input.Length > 0)
             {
@@ -341,6 +376,8 @@ public sealed class Typist
             this.lastProgressAt = now;
             this.needsPlainStart = false;
             this.reactivations = 0;
+            if (this.lastKeyBackground)
+                this.backgroundMisses = 0;
         }
 
         this.Step(s, input, now, dry);
@@ -351,7 +388,7 @@ public sealed class Typist
             this.lastProgressAt = now;
         }
         else if (this.Phase is (Phase.Reacting or Phase.Typing or Phase.BeforeSubmit or Phase.AwaitingVerdict or Phase.Erasing)
-                 && now - this.lastProgressAt > StallMs && this.held is null && (dry || KeySender.GameFocused))
+                 && now - this.lastProgressAt > StallMs && this.held is null && (dry || this.CanSend))
         {
             // Watchdog; an alt-tab pause is deliberate and does not count.
             this.Recover($"no progress in {this.Phase} for {StallMs / 1000}s");
@@ -444,9 +481,9 @@ public sealed class Typist
                     break;
                 }
 
-                if (!dry && !KeySender.GameFocused)
+                if (!dry && !this.CanSend)
                 {
-                    this.LastAction = NotFocused;
+                    this.LastAction = this.Paused;
                     break;
                 }
 
@@ -475,17 +512,17 @@ public sealed class Typist
                     break;
                 }
 
-                if (!string.Equals(input, this.Target, StringComparison.OrdinalIgnoreCase))
+                if (!SameText(input, this.Target))
                 {
                     this.Phase = Phase.Erasing;
                     this.LastAction = "box does not match the word — erasing";
                     break;
                 }
 
-                if (!dry && (this.held is not null || !KeySender.GameFocused))
+                if (!dry && (this.held is not null || !this.CanSend))
                 {
                     if (this.held is null)
-                        this.LastAction = NotFocused;
+                        this.LastAction = this.Paused;
                     break;
                 }
 
@@ -511,6 +548,8 @@ public sealed class Typist
 
                 if (input.Length == 0)
                 {
+                    if (this.lastKeyBackground)
+                        this.backgroundMisses = 0;
                     this.Typed = string.Empty;
                     this.Target = string.Empty;
                     this.Phase = Phase.Idle;
@@ -518,9 +557,10 @@ public sealed class Typist
                 }
                 else if (now - this.submittedAt > VerdictTimeoutMs && this.held is null)
                 {
+                    this.CountBackgroundMiss();
                     // Enter swallowed: press it again once if everything still checks out.
-                    var retry = this.enterRetries < 1 && Present(s, this.Target) && string.Equals(input, this.Target, StringComparison.OrdinalIgnoreCase)
-                                && KeySender.GameFocused && this.gaze.EmptyBy(now) - now > HumanTiming.SubmitOverheadMs;
+                    var retry = this.enterRetries < 1 && Present(s, this.Target) && SameText(input, this.Target)
+                                && this.CanSend && this.gaze.EmptyBy(now) - now > HumanTiming.SubmitOverheadMs;
                     if (!retry)
                     {
                         this.Recover("Enter did not submit");
@@ -547,9 +587,9 @@ public sealed class Typist
 
                 if (now < this.dueAt || this.held is not null)
                     break;
-                if (!dry && !KeySender.GameFocused)
+                if (!dry && !this.CanSend)
                 {
-                    this.LastAction = NotFocused;
+                    this.LastAction = this.Paused;
                     break;
                 }
 
@@ -690,6 +730,8 @@ public sealed class Typist
             if (input != this.activationFrom || this.reader.LastActivationAt >= this.activationSentAt)
             {
                 this.activationSentAt = 0;
+                if (this.lastKeyBackground)
+                    this.backgroundMisses = 0;
                 this.Typed = input;
                 this.Phase = Phase.Erasing;
                 this.dueAt = now + this.timing.Erase();
@@ -700,6 +742,7 @@ public sealed class Typist
             if (now - this.activationSentAt <= EchoTimeoutMs)
                 return;
             this.activationSentAt = 0;
+            this.CountBackgroundMiss();
             if (++this.activationTries >= 4)
             {
                 this.Recover("the box would not wake up");
@@ -711,9 +754,9 @@ public sealed class Typist
 
         if (now < this.dueAt)
             return;
-        if (!dry && !KeySender.GameFocused)
+        if (!dry && !this.CanSend)
         {
-            this.LastAction = NotFocused;
+            this.LastAction = this.Paused;
             return;
         }
 
@@ -723,9 +766,9 @@ public sealed class Typist
         this.activationFrom = input;
     }
 
-    // An unshifted letter on the active layout ('a' unless the layout is unusual).
+    // An unshifted letter key on the active layout ('a' unless the layout is unusual).
     private static KeyStroke? ActivationKey
-        => "aeiouxzq".Select(KeySender.Resolve).FirstOrDefault(k => k is { Shift: false });
+        => "aeiouxzq".Select(KeySender.Resolve).FirstOrDefault(k => k is { Shift: false, IsPacket: false });
 
     private void TickYielding(KtgSnapshot s, string input, long now)
     {
@@ -767,7 +810,7 @@ public sealed class Typist
             return;
         }
 
-        if (this.Target.Length > 0 && Present(s, this.Target) && this.Target.StartsWith(this.Typed, StringComparison.OrdinalIgnoreCase))
+        if (this.Target.Length > 0 && Present(s, this.Target) && StartsWithText(this.Target, this.Typed))
         {
             this.targetText = this.Typed + this.Expected(this.Target)[this.Typed.Length..];
             this.Phase = Phase.Typing;
@@ -807,15 +850,19 @@ public sealed class Typist
         this.dueAt = now;
     }
 
+    // Through SendInput while the game is in front, else as window messages (callers check CanSend).
     private bool Press(KeyStroke k, long now)
     {
-        if (!KeySender.Down(k))
+        var background = !KeySender.GameFocused;
+        if (!KeySender.Down(k, background))
         {
-            this.Recover("SendInput failed");
+            this.Recover(background ? "background key could not be sent" : "SendInput failed");
             return false;
         }
 
         this.held = k;
+        this.heldInBackground = background;
+        this.lastKeyBackground = background;
         this.keyUpAt = now + this.timing.KeyHold();
         this.lastProgressAt = now;
         this.lastKeyAt = now;
@@ -829,7 +876,7 @@ public sealed class Typist
             if (KeySender.Resolve(c) is not { } k)
             {
                 // Pick filters these; if one slips through, drop the word rather than mistype it.
-                this.LastAction = $"'{c}' cannot be typed on this layout — dropping \"{this.Target}\"";
+                this.LastAction = $"'{c}' cannot be typed — dropping \"{this.Target}\"";
                 this.Target = string.Empty;
                 this.Phase = this.Typed.Length > 0 ? Phase.Erasing : Phase.Idle;
                 return false;
@@ -878,7 +925,7 @@ public sealed class Typist
             return false;
         foreach (var w in s.Words)
         {
-            if (!w.Word.StartsWith(this.Typed, StringComparison.OrdinalIgnoreCase) || w.Word.Length <= this.Typed.Length || !KeySender.CanType(this.Expected(w.Word)))
+            if (!StartsWithText(w.Word, this.Typed) || w.Word.Length <= this.Typed.Length || this.skipWords.Contains(w.Word) || !KeySender.CanType(this.Expected(w.Word)))
                 continue;
             var old = this.Target;
             this.Target = w.Word;
@@ -898,19 +945,21 @@ public sealed class Typist
         var emptyBy = this.gaze.EmptyBy(now);
         var candidates = s.Words
             .Where(w => this.slotSeen.TryGetValue(w.SlotNodeId, out var seen) && now - seen.Since >= MinWordAgeMs)
-            .Where(w => !this.drySubmitted.Contains((w.SlotNodeId, w.Word)))
-            // Skip words with a character this layout only reaches through AltGr.
+            .Where(w => !this.drySubmitted.Contains((w.SlotNodeId, w.Word)) && !this.skipWords.Contains(w.Word))
+            // Any character goes (Unicode input for the ones without a plain/Shift key) except emoji.
             .Where(w => KeySender.CanType(this.Expected(w.Word)))
             .Where(w => emptyBy == long.MaxValue || startAt + this.timing.EstimateTyping(w.Word.Length) + HumanTiming.SubmitOverheadMs < emptyBy)
             .Select(w => (w.Word, Since: this.slotSeen[w.SlotNodeId].Since))
             .ToList();
         if (candidates.Count == 0)
             return null;
-        if (this.needsPlainStart && !this.config.DryRun)
+        if (!this.config.DryRun)
         {
-            var plain = candidates.Where(c => KeySender.Resolve(this.Expected(c.Word)[0]) is { Shift: false }).ToList();
-            if (plain.Count > 0)
-                candidates = plain;
+            // Prefer a first key known to wake the empty box: a real key (a Unicode character has not
+            // been seen doing it), unshifted after a stun.
+            var easy = candidates.Where(c => KeySender.Resolve(this.Expected(c.Word)[0]) is { IsPacket: false } k && !(k.Shift && this.needsPlainStart)).ToList();
+            if (easy.Count > 0)
+                candidates = easy;
         }
 
         if (!this.config.PreferOldestWord)
@@ -937,6 +986,33 @@ public sealed class Typist
             this.slotSeen.Remove(slot);
         // A dry "kill" lasts until the slot shows another word or empties.
         this.drySubmitted.RemoveWhere(d => !this.slotSeen.TryGetValue(d.Slot, out var seen) || seen.Word != d.Word);
+        this.skipWords.RemoveWhere(w => !s.Words.Any(x => x.Word == w));
+    }
+
+    // A key we sent did not show up. Lost background keys in a row mean the window messages do not
+    // reach the box: switch background typing off rather than keep sending keys blind.
+    private void CountBackgroundMiss()
+    {
+        if (this.lastKeyBackground && !this.backgroundFailed && ++this.backgroundMisses >= MaxBackgroundMisses)
+            this.DisableBackground($"{this.backgroundMisses} keys in a row did not reach the input box");
+    }
+
+    // The box changed in a way our last key cannot explain.
+    private void OnUnexpectedEcho(string input)
+    {
+        // A Unicode character that came out differently (the box may not take it): leave the word.
+        if (this.lastStroke is { IsPacket: true } && this.Target.Length > 0)
+            this.skipWords.Add(this.Target);
+        // Nobody can type into the game while it is behind another window: the message went wrong
+        // (a doubled or different character).
+        if (this.lastKeyBackground && !this.backgroundFailed && !KeySender.GameFocused)
+            this.DisableBackground($"the box shows \"{input}\" where \"{this.Typed}\" was expected");
+    }
+
+    private void DisableBackground(string why)
+    {
+        this.backgroundFailed = true;
+        this.notify($"background typing switched off: {why}. Typing continues while the game is in front; re-arm (/kba on) to try again.");
     }
 
     private void SetTarget(string word)
@@ -945,7 +1021,32 @@ public sealed class Typist
         this.targetText = this.Expected(word);
     }
 
-    private string Expected(string word) => this.config.TypeLowercase ? word.ToLowerInvariant() : word;
+    // Lowercase saves Shift presses, but only for A–Z: case folding was only observed for those
+    // ("rosa" hit "Rosa"), so any other letter is typed exactly as shown.
+    private string Expected(string word)
+        => this.config.TypeLowercase ? string.Create(word.Length, word, static (span, w) =>
+        {
+            for (var i = 0; i < w.Length; i++)
+                span[i] = FoldAscii(w[i]);
+        }) : word;
+
+    private static char FoldAscii(char c) => c is >= 'A' and <= 'Z' ? (char)(c + 32) : c;
+
+    // The box matches a word: A–Z ignoring case, every other character exactly.
+    private static bool SameText(string a, string b) => a.Length == b.Length && StartsWithText(a, b);
+
+    private static bool StartsWithText(string s, string prefix)
+    {
+        if (prefix.Length > s.Length)
+            return false;
+        for (var i = 0; i < prefix.Length; i++)
+        {
+            if (FoldAscii(s[i]) != FoldAscii(prefix[i]))
+                return false;
+        }
+
+        return true;
+    }
 
     private void Reset(Phase phase)
     {
@@ -958,6 +1059,7 @@ public sealed class Typist
         this.inputsDisabled = false;
         this.dueAt = 0;
         this.drySubmitted.Clear();
+        this.skipWords.Clear();
     }
 
     private static bool Present(KtgSnapshot s, string word)

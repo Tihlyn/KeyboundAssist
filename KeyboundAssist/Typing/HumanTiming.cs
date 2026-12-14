@@ -31,7 +31,8 @@ public sealed class HumanTiming
         var ms = this.LogNormal(meanMs * this.wordFactor / Math.Exp(sigma * sigma / 2), sigma);
         if (previous == ' ')
             ms += this.Uniform(30, 110);
-        if (char.IsUpper(next) || char.IsPunctuation(next) || char.IsSymbol(next))
+        // Shift, punctuation, and accents or symbols a person reaches through AltGr or a dead key.
+        if (char.IsUpper(next) || char.IsPunctuation(next) || char.IsSymbol(next) || next > 0x7F)
             ms += this.Uniform(25, 90);
         if (this.rng.NextDouble() < 0.02)
             ms += this.Uniform(180, 450);
